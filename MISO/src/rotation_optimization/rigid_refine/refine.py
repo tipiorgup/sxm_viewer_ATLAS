@@ -34,6 +34,18 @@ Energy
                                                stretches the O to acceptor bond.
       + phi restraint per linkage              flat bottom torsion restraint
                                                added to the MMFF force field
+      + sum_directions E_dir(angle)            a carbon aimed at a point (a
+                                               coordinate entry of `direction`),
+                                               seen from above, free within
+                                               direction_free degrees; a torque
+                                               only (see src/direction_targets.py)
+      + sum_pins k_p * max(0, |c_xy - t| - r_p)^2   lipid points, and for a
+                                               peptide every Calpha and every
+                                               functional point (c is the centroid
+                                               of the pin's atoms; z free)
+      + k_chi * sum_residues max(0, Vmin - V)^2   L guard: V is the signed
+                                               volume (N-CA).((C-CA)x(CB-CA)),
+                                               positive for L
 
 Forces on atoms are projected on each bead as a net force on the pivot and
 a torque about it; the face term enters as a torque only.  The structure is
@@ -56,9 +68,13 @@ from scipy.spatial.transform import Rotation as Rot
 
 from .beads import (BeadSet, attach_bridging_oxygens, bead_rigidity, build_beads,
                     find_linkages, oriented_normal, ring_pucker, template_deviation)
+from .peptide import (L_VOLUME_MIN, chirality_quads, find_residues, peptide_report,
+                      signed_volume)
 from ..structure import pdb_export
 from ..geometry.geometry_utils import rotate_molecule_around_com
 from ... import constants
+from ...direction_targets import (DIRECTION_FREE_DEG, DIRECTION_FLAG_DEG, planar_unit,
+                                  planar_angle_deg, planar_direction_term)
 
 
 @dataclass
@@ -101,6 +117,15 @@ class RigidRefineConfig:
     # point in x and y, stiff beyond; z free so the lipid can lie down.
     pin_radius: float = 0.15
     k_pin: float = 1000.0
+    # Peptide.  The STM circles of a peptide are centres of bright spots
+    # (Calpha and side chain features), not atom positions, so both are
+    # held loosely: free inside the radius in x and y, k beyond; z free.
+    r0_ca: float = 1.0
+    k_ca: float = 50.0
+    r0_func: float = 1.0
+    k_func: float = 50.0
+    # L guard on every residue with a side chain (kcal/mol/A^6 below Vmin).
+    k_chi: float = 50.0
     k_phi: float = 0.02                    # kcal/mol/deg^2 outside the window; 0 disables
     phi_window: float = 25.0
     # Bridging O to hydroxyl site springs (kcal/mol/A^2 per site); 0 disables.
@@ -111,6 +136,16 @@ class RigidRefineConfig:
     site_bond: float = 1.43                # C-O distance at which the site sits
     phi_ref_alpha: float = 70.0
     phi_ref_beta: float = -70.0
+    # Directions (carbons aimed at points): free within direction_free degrees
+    # seen from above, then a torque that rises to direction_torque
+    # (kcal/mol per radian).  Measured on cellobiose: 500 holds a target 60
+    # degrees off the bond axis at 17 to 20 degrees, and in a head on conflict
+    # (C4 aimed away from its partner) stretches the bridge C-O by 0.12 A
+    # while the direction gives and is flagged; 1000 stretched it by 0.31 A,
+    # 50 let the 60 degree case drift to 48 degrees.
+    direction_torque: float = 500.0
+    direction_free: float = DIRECTION_FREE_DEG
+    direction_flag: float = DIRECTION_FLAG_DEG
 
     # Descent (L-BFGS per slab increment, then a final run)
     final_iters: int = 2000
@@ -176,8 +211,8 @@ class _State:
     def __init__(self, pos0: np.ndarray, beadset: BeadSet):
         self.beadset = beadset
         self.pos = pos0.copy()
-        self.pivots = np.array([b.pivot for b in beadset.beads], dtype=float)
-        self.rots = np.array([np.eye(3) for _ in beadset.beads])
+        self.pivots = np.array([b.pivot for b in beadset.beads], dtype=float).reshape(-1, 3)
+        self.rots = np.array([np.eye(3) for _ in beadset.beads]).reshape(-1, 3, 3)
         self.free = np.array(beadset.free_atoms, dtype=int)
         self.sync()
 
@@ -213,7 +248,8 @@ class _State:
 # ---------------------------------------------------------------------------
 
 class RigidRefine:
-    def __init__(self, mol, beadset: BeadSet, linkages, cfg: RigidRefineConfig, pins=None):
+    def __init__(self, mol, beadset: BeadSet, linkages, cfg: RigidRefineConfig, pins=None,
+                 directions=None, chiral=None):
         self.mol = mol
         self.bs = beadset
         self.links = linkages
@@ -241,18 +277,43 @@ class RigidRefine:
         self.ff_plain = AllChem.MMFFGetMoleculeForceField(mol, props)   # no restraints, for the report
         self.ff_plain.Initialize()
 
-        self.target_xy = np.array([b.pivot[:2] for b in beadset.beads], dtype=float)
-        # Lipid pins: only free atoms can be pinned (a lipid carbon always is).
+        self.target_xy = np.array([b.pivot[:2] for b in beadset.beads], dtype=float).reshape(-1, 2)
+        # Pins: lipid points ({'atom': i}) and peptide Calpha / functional
+        # points ({'atoms': [...]}, the centroid is held).  Only free atoms
+        # can be pinned (lipid carbons and peptide atoms always are).
         free_set = set(beadset.free_atoms)
         self.pins = []
         for p_ in (pins or []):
-            if p_['atom'] in free_set:
-                self.pins.append({'atom': int(p_['atom']), 'xy': np.asarray(p_['xy'], dtype=float),
-                                  'label': p_.get('label', str(p_['atom']))})
+            atoms = [int(a) for a in (p_.get('atoms') or [p_['atom']])]
+            label = p_.get('label', str(atoms))
+            if atoms and all(a in free_set for a in atoms):
+                self.pins.append({'atoms': np.array(atoms, dtype=int), 'atom': atoms[0],
+                                  'xy': np.asarray(p_['xy'], dtype=float)[:2], 'label': label,
+                                  'radius': float(p_.get('radius', cfg.pin_radius)),
+                                  'k': float(p_.get('k', cfg.k_pin)),
+                                  'kind': p_.get('kind', 'lipid')})
             else:
-                print(f"  ! pin {p_.get('label', p_['atom'])}: atom {p_['atom']} is not free; "
-                      f"not pinned")
+                print(f"  ! pin {label}: atoms {atoms} are not all free; not pinned")
+        # L guard: (n, ca, c, cb) quads, all free atoms.
+        self.chiral = [tuple(int(a) for a in q) for q in (chiral or [])
+                       if all(int(a) in free_set for a in q)]
         self.faces = np.array([b.face for b in beadset.beads], dtype=float)
+        # Directions: (bead index, carbon atom, in plane unit vector from the
+        # bead's start pivot to the target, direction dict).
+        bead_by_name = {b.name: k for k, b in enumerate(beadset.beads)}
+        self.dirs = []
+        for d in (directions or []):
+            bk = bead_by_name.get(d['sugar'])
+            atom = None
+            if bk is not None:
+                atom = next((i for i in beadset.beads[bk].atoms
+                             if beadset.beads[bk].atom_names.get(i) == d['carbon']), None)
+            t_unit = None if bk is None else planar_unit(
+                np.asarray(d['target'], dtype=float) - beadset.beads[bk].pivot)
+            if atom is None or t_unit is None:
+                print(f"  ! direction {d['name']}: no bead or carbon found; not held in REFINE")
+                continue
+            self.dirs.append((bk, int(atom), t_unit, d))
 
         self.bead_mass = np.array([b.masses.sum() for b in beadset.beads])
         self.bead_inertia = np.array([max(b.inertia, 1.0) for b in beadset.beads])
@@ -328,12 +389,21 @@ class RigidRefine:
                 e_site += self.cfg.k_site * float(d @ d)
         e_pin = 0.0
         for p_ in self.pins:
-            r = float(np.linalg.norm(pos[p_['atom'], :2] - p_['xy']))
-            if r > self.cfg.pin_radius:
-                e_pin += self.cfg.k_pin * (r - self.cfg.pin_radius) ** 2
-        return (e_ff + e_ext + e_xy + e_face + e_site + e_pin,
+            r = float(np.linalg.norm(pos[p_['atoms'], :2].mean(axis=0) - p_['xy']))
+            if r > p_['radius']:
+                e_pin += p_['k'] * (r - p_['radius']) ** 2
+        e_chi = 0.0
+        for n, ca, c, cb in self.chiral:
+            viol = L_VOLUME_MIN - signed_volume(pos, n, ca, c, cb)
+            if viol > 0:
+                e_chi += self.cfg.k_chi * viol ** 2
+        e_dir = 0.0
+        for bk, atom, t_unit, _ in self.dirs:
+            e_dir += planar_direction_term(pos[atom] - st.pivots[bk], t_unit,
+                                           self.cfg.direction_torque, self.cfg.direction_free)[0]
+        return (e_ff + e_ext + e_xy + e_face + e_site + e_pin + e_chi + e_dir,
                 {'ff': e_ff, 'ext': e_ext, 'xy': e_xy, 'face': e_face, 'site': e_site,
-                 'pin': e_pin})
+                 'pin': e_pin, 'chi': e_chi, 'dir': e_dir})
 
     # -- generalized forces -------------------------------------------------
 
@@ -346,10 +416,21 @@ class RigidRefine:
                                        slab_z, ceiling_z, self.cfg)
         f[:, 2] += fz
         for p_ in self.pins:
-            d = pos[p_['atom'], :2] - p_['xy']
+            d = pos[p_['atoms'], :2].mean(axis=0) - p_['xy']
             r = float(np.linalg.norm(d))
-            if r > self.cfg.pin_radius:
-                f[p_['atom'], :2] -= 2.0 * self.cfg.k_pin * (r - self.cfg.pin_radius) * d / r
+            if r > p_['radius']:
+                fc = 2.0 * p_['k'] * (r - p_['radius']) * d / r / len(p_['atoms'])
+                f[p_['atoms'], :2] -= fc
+        for n, ca, c, cb in self.chiral:
+            a, b, dd = pos[n] - pos[ca], pos[c] - pos[ca], pos[cb] - pos[ca]
+            viol = L_VOLUME_MIN - float(np.dot(a, np.cross(b, dd)))
+            if viol > 0:
+                pre = 2.0 * self.cfg.k_chi * viol          # force = pre * dV/dx
+                ga, gb, gd = np.cross(b, dd), np.cross(dd, a), np.cross(a, b)
+                f[n] += pre * ga
+                f[c] += pre * gb
+                f[cb] += pre * gd
+                f[ca] -= pre * (ga + gb + gd)
 
         nb = len(self.bs.beads)
         F = np.zeros((nb, 3))
@@ -374,6 +455,12 @@ class RigidRefine:
                     if viol > 0:
                         dE_dnz = -2.0 * self.cfg.k_face * viol * self.faces[k]
                         T[k] -= dE_dnz * np.cross(nrm, np.array([0.0, 0.0, 1.0]))
+        for bk, atom, t_unit, _ in self.dirs:   # rotation only: a torque on the bead
+            u = pos[atom] - st.pivots[bk]
+            _, g = planar_direction_term(u, t_unit, self.cfg.direction_torque,
+                                         self.cfg.direction_free)
+            if g.any():
+                T[bk] -= np.cross(u, g)
         for bk, sw, fr in site_reaction:       # reaction on the acceptor bead at its site
             F[bk] += fr
             T[bk] += np.cross(sw - st.pivots[bk], fr)
@@ -464,19 +551,24 @@ class RigidRefine:
                 r2 = np.linalg.norm(s.pos[l['o']] - s.pos[l['ca']])
                 worst = max(worst, float(max(r1, r2) - cfg.site_bond))
             E, parts = self.energy(s, slab, ceil)
+            worst_dir = max((planar_angle_deg(s.pos[a] - s.pivots[bk], t)
+                             for bk, a, t, _ in self.dirs), default=0.0)
             row = {'stage': name, 'max_rigid_rmsd': max((r['rmsd'] for r in rig), default=0.0),
                    'mirror': any(r['mirror'] for r in rig), 'moved_rmsd': moved,
                    'faces_ok': faces_ok, 'worst_stretch': worst,
                    'max_xy_drift': float(np.linalg.norm(s.pivots[:, :2] - self.target_xy, axis=1).max()),
                    'z_min': float(s.pos[:, 2].min()), 'z_max': float(s.pos[:, 2].max()),
                    'E': E, 'ff': parts['ff'], 'ext': parts['ext'], 'xy': parts['xy'],
-                   'face': parts['face'], 'site': parts['site'], 't': time.perf_counter() - t0}
+                   'face': parts['face'], 'site': parts['site'], 'dir': parts['dir'],
+                   'worst_direction': worst_dir, 't': time.perf_counter() - t0}
             stages.append(row)
             if cfg.verbose:
                 print(f"  [{name:<8}] rigid rmsd {row['max_rigid_rmsd']:.1e}  moved {moved:5.2f} A  "
                       f"faces {'ok' if faces_ok else 'LOST'}  stretch {worst:+.3f}  "
                       f"xy {row['max_xy_drift']:.2f}  z {row['z_min']:.2f}..{row['z_max']:.2f}  "
-                      f"ff {parts['ff']:.1f}  site {parts['site']:.1f}  {row['t']:.1f} s")
+                      f"ff {parts['ff']:.1f}  site {parts['site']:.1f}"
+                      + (f"  direction {worst_dir:.1f} deg" if self.dirs else "")
+                      + f"  {row['t']:.1f} s")
 
         lift = cfg.floor_z + cfg.start_clearance - float(st.pos[:, 2].min())
         if lift > 0:
@@ -596,7 +688,7 @@ def linkage_report(pos, links, beadset: BeadSet, co_ideal=1.43):
 
 def refine_structure(mol_h, mol_no_h=None, chain_dict=None, linkage_definitions=None,
                      fixed_atoms=(), config: Optional[RigidRefineConfig] = None,
-                     residue_index=None, pins=None):
+                     residue_index=None, pins=None, directions=None, peptide=None):
     """
     Rigid body REFINE of an exported structure.
 
@@ -609,6 +701,14 @@ def refine_structure(mol_h, mol_no_h=None, chain_dict=None, linkage_definitions=
     fixed_atoms : atom indices held fixed (linker rings and the like).
     pins : [{'atom': index, 'xy': (x, y), 'label': str}], lipid carbons held at
         their point in x and y (free inside cfg.pin_radius, stiff beyond); z free.
+    directions : [{'sugar', 'carbon', 'target', 'name'}], carbons aimed at points
+        (direction_targets.direction_targets); held seen from above with a free
+        zone of cfg.direction_free degrees, reported per direction.
+    peptide : peptide_data['experimental_data'] (one dict per residue with 'aa',
+        'ca_position', 'functional_position'), or None.  Each Calpha is held
+        within cfg.r0_ca of its circle (k_ca) and each functional point within
+        cfg.r0_func of its circle (k_func), in x and y only; every residue with
+        a side chain is kept L (k_chi).  The report gets a 'peptide' entry.
 
     Returns (mol_out, report).  mol_out is a copy of mol_h with new coordinates.
     """
@@ -637,7 +737,26 @@ def refine_structure(mol_h, mol_no_h=None, chain_dict=None, linkage_definitions=
         conf.SetAtomPosition(i, pos0[i].tolist())
     pre = template_deviation(mol, bs, chain_dict, verbose=cfg.verbose) if chain_dict else []
 
-    engine = RigidRefine(mol, bs, links, cfg, pins=pins)
+    pins = list(pins or [])
+    residues, chiral = [], []
+    if peptide:
+        in_beads = {i for b in bs.beads for i in b.atoms} | set(bs.fixed_atoms)
+        residues = find_residues(mol, peptide, excluded=in_beads, verbose=cfg.verbose)
+        for r in residues:
+            pins.append({'atoms': [r['ca']], 'xy': r['ca_xy'], 'radius': cfg.r0_ca,
+                         'k': cfg.k_ca, 'label': f"{r['label']} Calpha", 'kind': 'ca'})
+            if r['func_xy'] is not None and r['func_atoms']:
+                pins.append({'atoms': r['func_atoms'], 'xy': r['func_xy'], 'radius': cfg.r0_func,
+                             'k': cfg.k_func, 'label': f"{r['label']} {r['func_kind']}",
+                             'kind': 'func'})
+        chiral = chirality_quads(residues, bs.free_atoms)
+        if cfg.verbose and residues:
+            n_func = sum(1 for p_ in pins if p_.get('kind') == 'func')
+            print(f"  Peptide restraints: {len(residues)} Calpha within {cfg.r0_ca:.2f} A "
+                  f"(k {cfg.k_ca:g}), {n_func} functional points within {cfg.r0_func:.2f} A "
+                  f"(k {cfg.k_func:g}), {len(chiral)} residues kept L (k {cfg.k_chi:g})")
+
+    engine = RigidRefine(mol, bs, links, cfg, pins=pins, directions=directions, chiral=chiral)
     st0 = _State(pos0, bs)
     st, run = engine.run(st0)
 
@@ -700,10 +819,20 @@ def refine_structure(mol_h, mol_no_h=None, chain_dict=None, linkage_definitions=
     for r in link_rows:
         r.setdefault('site_angle_donor', 0.0)      # rigid in the donor bead
         r['stereo_ok'] = max(r['site_angle_donor'], r.get('site_angle_acceptor', 0.0)) < 90.0
-    pin_rows = [{'label': p_['label'], 'atom': p_['atom'], 'xy_target': p_['xy'].tolist(),
-                 'xy_off_start': float(np.linalg.norm(pos0[p_['atom'], :2] - p_['xy'])),
-                 'xy_off': float(np.linalg.norm(st.pos[p_['atom'], :2] - p_['xy'])),
-                 'z': float(st.pos[p_['atom'], 2])} for p_ in engine.pins]
+    pin_rows = [{'label': p_['label'], 'atom': p_['atom'], 'atoms': p_['atoms'].tolist(),
+                 'kind': p_['kind'], 'xy_target': p_['xy'].tolist(),
+                 'xy_off_start': float(np.linalg.norm(pos0[p_['atoms'], :2].mean(axis=0) - p_['xy'])),
+                 'xy_off': float(np.linalg.norm(st.pos[p_['atoms'], :2].mean(axis=0) - p_['xy'])),
+                 'z': float(st.pos[p_['atoms'], 2].mean())} for p_ in engine.pins]
+    pep = peptide_report(mol, st.pos, residues) if residues else None
+    pep_start = peptide_report(mol, pos0, residues) if residues else None
+    direction_rows = []
+    for bk, atom, t_unit, d in engine.dirs:
+        a0 = planar_angle_deg(pos0[atom] - bs.beads[bk].pivot, t_unit)
+        a1 = planar_angle_deg(st.pos[atom] - st.pivots[bk], t_unit)
+        direction_rows.append({'name': d['name'], 'sugar': d['sugar'], 'carbon': d['carbon'],
+                               'target': list(d['target']), 'angle_start': a0, 'angle': a1,
+                               'flagged': a1 > cfg.direction_flag})
     e_mmff = float(engine.ff_plain.CalcEnergy(st.pos.ravel().tolist()))
     e_mmff0 = float(engine.ff_plain.CalcEnergy(pos0.ravel().tolist()))
     report = {'run': run, 'beads': beads_rows, 'linkages': link_rows, 'state': state_rows,
@@ -713,7 +842,10 @@ def refine_structure(mol_h, mol_no_h=None, chain_dict=None, linkage_definitions=
               'max_rigid_rmsd': max((r['rmsd'] for r in rig), default=0.0),
               'faces_kept': all(r['face_kept'] for r in beads_rows),
               'stereo_ok': all(r['stereo_ok'] for r in link_rows),
-              'ceiling': engine.ceiling, 'thickness': engine.thickness}
+              'peptide': pep, 'peptide_start': pep_start,
+              'ceiling': engine.ceiling, 'thickness': engine.thickness,
+              'directions': direction_rows,
+              'worst_direction': max((r['angle'] for r in direction_rows), default=0.0)}
     if cfg.verbose:
         print(f"  MMFF energy (no restraints): {e_mmff0:.2f} -> {e_mmff:.2f} kcal/mol")
         print("  Beads after REFINE:")
@@ -723,12 +855,32 @@ def refine_structure(mol_h, mol_no_h=None, chain_dict=None, linkage_definitions=
                   f"{'' if r['face_kept'] else ' LOST'}  xy drift={r['xy_drift']:.2f} A  "
                   f"z {r['z_start']:.2f}->{r['z']:.2f} A"
                   + (f"  Q={r['Q']:.2f} theta={r['theta']:.0f}" if r['Q'] is not None else ''))
-        if pin_rows:
+        lipid_rows = [r for r in pin_rows if r['kind'] == 'lipid']
+        if lipid_rows:
             print("  Lipid points after REFINE (held within "
                   f"{cfg.pin_radius:.2f} A in xy):")
-            for r in pin_rows:
+            for r in lipid_rows:
                 print(f"    {r['label']:<42} off its point {r['xy_off_start']:.3f} -> "
                       f"{r['xy_off']:.3f} A, z {r['z']:.2f} A")
+        if direction_rows:
+            print(f"  Directions after REFINE (free within {cfg.direction_free:.0f} deg, "
+                  f"flagged above {cfg.direction_flag:.0f} deg, seen from above):")
+            for r in direction_rows:
+                print(f"    {r['name']:<16} {r['angle_start']:5.1f} -> {r['angle']:5.1f} deg"
+                      + ("  FLAGGED (cannot be met; built as close as possible)"
+                         if r['flagged'] else ""))
+        if pep is not None:
+            print(f"  Peptide after REFINE (Calpha held within {cfg.r0_ca:.2f} A, "
+                  f"functional points within {cfg.r0_func:.2f} A):")
+            for r, r0 in zip(pep['residues'], pep_start['residues']):
+                func = ('' if r['func_drift'] is None else
+                        f"  functional ({r['func_kind']}) {r0['func_drift']:.2f} -> {r['func_drift']:.2f} A")
+                print(f"    {r['residue']:<8} Calpha {r0['ca_drift']:.2f} -> {r['ca_drift']:.2f} A"
+                      f"{func}  {r['hand'] or '-'}"
+                      + ('  WRONG HAND' if r['hand'] == 'D' else '  FLAT CALPHA' if r['hand'] == 'flat' else ''))
+            print(f"    longest backbone bond {pep['longest_bond']:.2f} A, worst peptide bond "
+                  f"twist {pep['worst_omega_dev']:.0f} deg from trans, D residues {pep['n_D']}, "
+                  f"flat Calpha {pep['n_flat']}")
         print("  Linkages after REFINE:")
         for r in link_rows:
             print(f"    {r['name']:<28} C-O {r['r_donor']:.3f}/{r['r_acceptor']:.3f} A "

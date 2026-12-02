@@ -13,6 +13,12 @@ minimises, over all sugars together,
       + k_bridge * sum_linkages  |O_donor - O_acceptor|^2
       + k_face   * sum_sugars    max(0, margin - face * n_z)^2
       + k_clash  * sum_pairs     max(0, limit - |x_i - x_j|)^2
+      + sum_directions E_dir(in plane angle)
+
+The direction term keeps a carbon aimed at a point (a coordinate entry of
+`direction`, see src/direction_targets.py), seen from above, with a free zone
+of direction_free degrees; it never makes a state invalid.  An angle above
+direction_flag degrees is listed in report['directions'] as flagged.
 
 O_donor and O_acceptor are the two hydroxyl oxygens the bridge replaces.
 Bringing them together puts both carbons in a tetrahedral arrangement
@@ -36,6 +42,8 @@ import numpy as np
 from scipy.spatial.transform import Rotation as R
 
 from .rotation_optimization import ring_atom_order, oriented_ring_normal, face_sign
+from ...direction_targets import (DIRECTION_FREE_DEG, DIRECTION_FLAG_DEG, planar_unit,
+                                  planar_angle_deg, planar_direction_term)
 from ..geometry.geometry_utils import rotate_molecule_around_com
 
 IDEAL_BRIDGE_CC = 2.44          # 1.43 A C-O bonds at 117 degrees
@@ -70,7 +78,10 @@ def joint_rigid_rotation(chain_dict, linkages, face_state=None,
                          k_face=200.0, k_clash=1.0,
                          face_margin=0.3, clash_limit=2.9, bonded_clash_limit=2.5,
                          max_iter=4000, tol=1e-7, max_step=0.1,
-                         max_gap=6.0, min_gap=2.1, fixed=None, verbose=True):
+                         max_gap=6.0, min_gap=2.1, fixed=None, verbose=True,
+                         directions=None, direction_torque=15.0,
+                         direction_free=DIRECTION_FREE_DEG,
+                         direction_flag=DIRECTION_FLAG_DEG):
     """
     Rotate every sugar in chain_dict about its COM to close the linkages.
 
@@ -100,13 +111,21 @@ def joint_rigid_rotation(chain_dict, linkages, face_state=None,
                  bridge angle would be far too acute.
     fixed      : names of sugars that keep their orientation (user defined
                  rotations from the orientation CSV); they do not rotate here.
+    directions : [{'sugar', 'carbon', 'target', 'name'}] carbons aimed at
+                 points.  Free within direction_free degrees seen from
+                 above, then a torque up to direction_torque (about what a
+                 linkage stretched by 0.5 A pushes back with, so a direction
+                 cannot tear a linkage open).  A direction is never a reason
+                 to reject a state; one that ends more than direction_flag
+                 degrees off is flagged in the report.
 
     Returns
     -------
     (new_chain_dict, report)
         report keys: 'valid', 'reason', 'gaps' {linkage name: A},
         'worst_gap', 'faces_kept', 'min_nonbonded' (A), 'energy',
-        'energy_start', 'n_iter'
+        'energy_start', 'n_iter', 'directions' [{'name', 'sugar', 'carbon',
+        'angle_start', 'angle', 'flagged'}], 'worst_direction' (degrees)
     """
     names = [n for n in chain_dict if ring_atom_order(chain_dict[n]) is not None
              or any(n in (l[0], l[2]) for l in linkages)]
@@ -147,6 +166,17 @@ def joint_rigid_rotation(chain_dict, linkages, face_state=None,
             target = np.asarray(acceptor, dtype=float)[:3]
             d_init = float(np.linalg.norm(rel[kd][id_] + coms[kd] - target))
             coord_links.append((lname, kd, id_, target, d_init))
+
+    # directions: (name, sugar index, carbon index, in plane unit vector to target)
+    dir_terms = []
+    for d in directions or []:
+        if d['sugar'] not in index or d['carbon'] not in chain_dict[d['sugar']]['carbon_map']:
+            continue
+        k_ = index[d['sugar']]
+        t_unit = planar_unit(np.asarray(d['target'], dtype=float) - coms[k_])
+        if t_unit is None:
+            continue
+        dir_terms.append((d, k_, chain_dict[d['sugar']]['carbon_map'][d['carbon']], t_unit))
 
     # clash atoms: heavy atoms that stay after bridging
     heavy = []
@@ -209,6 +239,12 @@ def joint_rigid_rotation(chain_dict, linkages, face_state=None,
             if d > d_init:
                 e += k_link * (d - d_init) ** 2
                 grad[kd][id_] += 2 * k_link * (d - d_init) * v / max(d, 1e-9)
+        for d, k_, ic, t_unit in dir_terms:
+            e_d, g_d = planar_direction_term(pos[k_][ic] - coms[k_], t_unit,
+                                             direction_torque, direction_free)
+            if e_d:
+                e += e_d
+                grad[k_][ic] += g_d
         for k in range(len(names)):
             if faces[k] in (1, -1) and normals[k] is not None:
                 n = rots[k] @ normals[k]
@@ -237,6 +273,8 @@ def joint_rigid_rotation(chain_dict, linkages, face_state=None,
     pinned = [n in fixed for n in names]
     rots = [np.eye(3) for _ in names]
     e, torques, pos = evaluate(rots)
+    angle_start = {d['name']: planar_angle_deg(pos[k_][ic] - coms[k_], t_unit)
+                   for d, k_, ic, t_unit in dir_terms}
     e_start = e
     alpha, it = 0.05, 0
     for it in range(1, max_iter + 1):
@@ -301,11 +339,19 @@ def joint_rigid_rotation(chain_dict, linkages, face_state=None,
         reasons.append(f"linkage collapsed ({shortest:.2f} A < {min_gap:.2f} A)")
     if not faces_kept:
         reasons.append("face state could not be kept")
+    direction_rows = []
+    for d, k_, ic, t_unit in dir_terms:
+        ang = planar_angle_deg(pos[k_][ic] - coms[k_], t_unit)
+        direction_rows.append({'name': d['name'], 'sugar': d['sugar'], 'carbon': d['carbon'],
+                               'angle_start': angle_start[d['name']], 'angle': ang,
+                               'flagged': ang > direction_flag,
+                               'fixed_orientation': pinned[k_]})
     report = {'valid': not reasons, 'reason': '; '.join(reasons) or 'ok',
               'gaps': gaps, 'worst_gap': worst, 'shortest_gap': shortest,
               'faces_kept': faces_kept, 'open': open_links,
               'min_nonbonded': min_nb, 'energy': e, 'energy_start': e_start,
-              'n_iter': it}
+              'n_iter': it, 'directions': direction_rows,
+              'worst_direction': max((r['angle'] for r in direction_rows), default=0.0)}
     if verbose:
         print(f"\nJOINT RIGID ROTATION ({len(names)} sugars, {len(mol_links)} linkages, "
               f"COMs fixed, rings rigid)")
@@ -317,5 +363,9 @@ def joint_rigid_rotation(chain_dict, linkages, face_state=None,
             print("  open linkages accepted (layout cannot close them; built with a long bond, "
                   "REFINE shares the error between bond and xy): "
                   + ", ".join(f"{ln} {g:.2f} A" for ln, g in sorted(open_links.items())))
+        for r in direction_rows:
+            print(f"  direction {r['name']:<16} {r['angle_start']:5.1f} -> {r['angle']:5.1f} deg"
+                  + ("  FLAGGED (cannot be met; built as close as possible)" if r['flagged'] else "")
+                  + ("  (user orientation, not rotated)" if r['fixed_orientation'] else ""))
         print(f"  state {'ACCEPTED' if report['valid'] else 'REJECTED: ' + report['reason']}")
     return new_chain, report

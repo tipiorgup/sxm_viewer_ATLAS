@@ -498,6 +498,13 @@ def fixed_orientation_molecules(molecule_data_dict):
     return {m for m, md in molecule_data_dict.items() if md.get('fixed_orientation')}
 
 
+def config_directions(config):
+    """Carbons aimed at points: the coordinate entries of config['direction']
+    (already resolved to [x, y, z]), see src/direction_targets.py."""
+    from src.direction_targets import direction_targets
+    return direction_targets(config.get('direction'))
+
+
 def _glycosidic_linkages(config):
     """Normalised glycosidic linkages (falls back to 'direction')."""
     links = config.get('glycosidic_bonds') or config['direction']
@@ -534,7 +541,8 @@ def plan_face_states(molecule_data_dict, config, n_polymers, seed=0, pool_factor
     screening = None
     allowed = None
     if screen:
-        screening = screen_faces(molecule_data_dict, _glycosidic_linkages(config), seed=seed)
+        screening = screen_faces(molecule_data_dict, _glycosidic_linkages(config), seed=seed,
+                                 directions=config_directions(config))
         allowed = {m: screening[m]['valid'] for m in mol_order if m in screening}
     # A user defined orientation fixes the face: it is not enumerated.
     from src.rotation_optimization.rotation.rotation_optimization import face_sign
@@ -623,7 +631,8 @@ def build_glycan_chain(molecule_data_dict, config, iterations, face_state=None, 
         from src.rotation_optimization.rotation.joint_rotation import joint_rigid_rotation
         chain_dict, report = joint_rigid_rotation(
             chain_dict, _glycosidic_linkages(config), face_state, max_gap=max_gap,
-            fixed=fixed_orientation_molecules(molecule_data_dict))
+            fixed=fixed_orientation_molecules(molecule_data_dict),
+            directions=config_directions(config))
 
     print("\nCreating glycosidic bonds...")
     bonds_glyco = building_chain.create_glycosidic_bonds_in_chain(
@@ -1313,7 +1322,7 @@ def extract_lipid_tail_indices_3_points(final_no_h, molecule_data_dict):
 # PEPTIDE BUILDING
 # ============================================================================
 
-def build_peptide(config, circles):
+def build_peptide(config, circles, placement='rigid_residues'):
     """
     Build peptide from configuration.
     
@@ -1368,7 +1377,8 @@ def build_peptide(config, circles):
     peptide_data = peptide_building.build_peptide_with_rdkit_ca(
         aa_sequence=peptide_sequence,
         residue_data=residue_data,
-        cyclic=cyclic
+        cyclic=cyclic,
+        placement=placement
     )   
     
     print(f"\n✓ Peptide built: {peptide_data['biln']}")

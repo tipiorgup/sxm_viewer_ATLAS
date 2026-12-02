@@ -142,10 +142,11 @@ for canonical_name, info in AA_GLYCOSYLATION_INFO.items():
     for code in info['codes']:
         AA_CODE_TO_NAME[code] = canonical_name
 
-def build_peptide_with_rdkit_ca(aa_sequence, residue_data, cyclic=False, linker_data=None):
+def build_peptide_with_rdkit_ca(aa_sequence, residue_data, cyclic=False, linker_data=None,
+                                placement='rigid_residues'):
     """
     Build peptide with RDKit positioned at Cα + functional group coordinates.
-    
+
     Parameters:
     - aa_sequence: 'N-F-A' or ['Asn', 'Phe', 'Ala']
     - residue_data: List of dicts with keys:
@@ -154,7 +155,20 @@ def build_peptide_with_rdkit_ca(aa_sequence, residue_data, cyclic=False, linker_
             'ca_position': [x, y, z],
             'functional_position': [x, y, z] or None
         }
+    - placement: how a linear peptide is put on its trace.
+        'rigid_residues' (default, for the rigid REFINE): every residue keeps
+            its own embedded 3D geometry (bond lengths, L chirality) and is
+            moved as a rigid body, Calpha exactly on its circle; nothing is
+            flattened.  The peptide bonds between residues start open and the
+            REFINE closes them.  See position_peptide_rigid_residues.
+        'legacy': global Kabsch (or per residue translation above 40
+            residues), every atom flattened to z = 0, side chains rotated in
+            xy.  Kept for the atom level REFINE.
+      Cyclic peptides always use their own path.
     """
+    if placement not in ('rigid_residues', 'legacy'):
+        raise ValueError(f"placement must be 'rigid_residues' or 'legacy', got {placement!r}")
+    rigid_residues = (not cyclic) and placement == 'rigid_residues'
     
     if isinstance(aa_sequence, str):
         aa_map = {'N': 'Asn', 'F': 'Phe', 'A': 'Ala', 'S': 'Ser', 'T': 'Thr', 
@@ -174,7 +188,12 @@ def build_peptide_with_rdkit_ca(aa_sequence, residue_data, cyclic=False, linker_
     # experimental Cα. Small peptides keep the existing (good-geometry) path.
     PER_RESIDUE_THRESHOLD = 40
     big_chain = (not cyclic) and len(aa_sequence) > PER_RESIDUE_THRESHOLD
-    if big_chain:
+    if rigid_residues:
+        # Each residue's own embedded geometry is all the rigid placement
+        # needs, so the whole peptide is never embedded, whatever its length.
+        big_chain = True
+        print(f"  Rigid residue placement ({len(aa_sequence)} residues, no flattening)")
+    elif big_chain:
         print(f"  Large chain ({len(aa_sequence)} residues) → "
               f"per-residue placement (skipping whole-peptide embed)")
 
@@ -316,6 +335,8 @@ def build_peptide_with_rdkit_ca(aa_sequence, residue_data, cyclic=False, linker_
         peptide, residue_info = close_peptide_ring(peptide, residue_info)
         peptide = embed_cyclic_molecule(peptide, residue_info, residue_data)
         position_cyclic_peptide(peptide, residue_info, residue_data)
+    elif rigid_residues:
+        position_peptide_rigid_residues(peptide, residue_info, residue_data)
     elif big_chain:
         position_peptide_per_residue(
             peptide, residue_info, residue_data
@@ -344,7 +365,9 @@ def build_peptide_with_rdkit_ca(aa_sequence, residue_data, cyclic=False, linker_
     print(f"  Z spread: {z_range:.6f} Å")
     print(f"  Z mean: {z_mean:.6f} Å")
     
-    if z_range < 0.001:
+    if rigid_residues:
+        print(f"  Residues keep their 3D shape; the REFINE press flattens the peptide")
+    elif z_range < 0.001:
         print(f"  Peptide is FLAT (spread < 0.001 Å)")
     elif z_range < 0.01:
         print(f"  Peptide has small height variation (< 0.01 Å)")
@@ -368,7 +391,8 @@ def build_peptide_with_rdkit_ca(aa_sequence, residue_data, cyclic=False, linker_
         'atom_positions': atom_positions,
         'conformer': conf,
         'residue_info': residue_info,
-        'experimental_data': residue_data
+        'experimental_data': residue_data,
+        'placement': 'rigid_residues' if rigid_residues else ('cyclic' if cyclic else 'legacy'),
     }
 
 def find_all_ca_in_macrocycle(mol, aa_sequence):
@@ -598,7 +622,7 @@ def _rotate_side_chain_toward(conf, side_atoms, ca_xy, target_xy):
         return 0.0
     cv = current_vec / np.linalg.norm(current_vec)
     tv = target_vec  / np.linalg.norm(target_vec)
-    angle = np.arctan2(np.cross(cv, tv), np.dot(cv, tv))
+    angle = np.arctan2(cv[0] * tv[1] - cv[1] * tv[0], np.dot(cv, tv))
     cos_a, sin_a = np.cos(angle), np.sin(angle)
     rot2d = np.array([[cos_a, -sin_a], [sin_a, cos_a]])
     for atom_idx in side_atoms:
@@ -698,6 +722,115 @@ def position_peptide_per_residue(peptide, residue_info, residue_data):
             conf.SetAtomPosition(aid, p.tolist())
 
     _orient_all_side_chains(peptide, conf, residue_info, residue_data)
+
+
+def _backbone_n_c(mol, ca_idx):
+    """Backbone N and carbonyl C bonded to a Calpha (None when absent)."""
+    n_idx = c_idx = None
+    for nb in mol.GetAtomWithIdx(ca_idx).GetNeighbors():
+        if nb.GetSymbol() == 'N':
+            n_idx = nb.GetIdx()
+        elif nb.GetSymbol() == 'C' and any(
+                b.GetBondTypeAsDouble() == 2.0 and b.GetOtherAtom(nb).GetSymbol() == 'O'
+                for b in nb.GetBonds()):
+            c_idx = nb.GetIdx()
+    return n_idx, c_idx
+
+
+def _axis_rotation(axis, angle):
+    """Rotation matrix for *angle* (radians) about the unit vector *axis*."""
+    a = np.asarray(axis, dtype=float)
+    a = a / np.linalg.norm(a)
+    K = np.array([[0.0, -a[2], a[1]], [a[2], 0.0, -a[0]], [-a[1], a[0], 0.0]])
+    return np.eye(3) + np.sin(angle) * K + (1.0 - np.cos(angle)) * (K @ K)
+
+
+def position_peptide_rigid_residues(peptide, residue_info, residue_data, angle_step_deg=5.0):
+    """
+    Put every residue of a linear peptide on its trace as a rigid body.
+
+    Each residue keeps the geometry of its own RDKit embed (bond lengths,
+    angles, L chirality); only a proper rotation and a translation are
+    applied, so no atom is projected and no stereocentre can flip here.
+
+    1. The residue's N to C direction is turned onto the trace direction at
+       that residue (next circle minus previous circle, in the surface plane).
+    2. The residue is turned about that direction: the angle keeps the residue
+       flat on the surface and points its side chain toward its
+       functional_position when one is given (otherwise residues alternate
+       sides, as in an extended strand).
+    3. It is translated so that its Calpha sits exactly on its circle.
+
+    The peptide bonds between residues start open (the circles do not respect
+    the 3.8 A Calpha spacing exactly); the rigid REFINE closes them while the
+    Calpha and functional restraints hold the circles.
+    """
+    if peptide.GetNumConformers() == 0:
+        raise ValueError("position_peptide_rigid_residues: peptide has no conformer")
+    conf = peptide.GetConformer()
+    pos = np.array(conf.GetPositions(), dtype=float)
+
+    members = {}
+    for atom in peptide.GetAtoms():
+        if atom.HasProp('residue_id'):
+            members.setdefault(atom.GetIntProp('residue_id'), []).append(atom.GetIdx())
+    for atom in peptide.GetAtoms():
+        if not atom.HasProp('residue_id'):
+            heavy = [n for n in atom.GetNeighbors() if n.HasProp('residue_id')]
+            if heavy:
+                members.setdefault(heavy[0].GetIntProp('residue_id'), []).append(atom.GetIdx())
+
+    targets = np.array([rd['ca_position'] for rd in residue_data], dtype=float)
+    n_res = len(residue_info)
+    steps = np.radians(np.arange(0.0, 360.0, angle_step_deg))
+
+    print(f"\nRigid residue placement ({n_res} residues):")
+    for k, (ri, rd) in enumerate(zip(residue_info, residue_data)):
+        ca = ri['ca_idx']
+        atoms = members.get(k, [ca])
+        n_idx, c_idx = _backbone_n_c(peptide, ca)
+
+        u = targets[min(k + 1, n_res - 1)] - targets[max(k - 1, 0)]
+        u[2] = 0.0
+        u = u / np.linalg.norm(u) if np.linalg.norm(u) > 1e-6 else np.array([1.0, 0.0, 0.0])
+
+        rel = pos[atoms] - pos[ca]
+        if n_idx is not None and c_idx is not None:
+            rel = rel @ calculate_alignment_rotation(pos[c_idx] - pos[n_idx], u).T
+
+        local = {a: i for i, a in enumerate(atoms)}
+        side = [local[a] for a in _get_side_chain_atoms_linear(peptide, ca)
+                if a in local and peptide.GetAtomWithIdx(a).GetSymbol() != 'H']
+        func = rd.get('functional_position')
+        want = None
+        if func is not None:
+            want = np.asarray(func[:2], dtype=float) - targets[k, :2]
+            want = want / np.linalg.norm(want) if np.linalg.norm(want) > 1e-6 else None
+
+        best = None
+        for ang in steps:
+            trial = rel @ _axis_rotation(u, ang).T
+            score = float(trial[:, 2].max() - trial[:, 2].min())       # flat on the surface
+            if side:
+                s_xy = trial[side, :2].mean(axis=0)
+                if want is not None:
+                    score -= 2.0 * float(s_xy @ want)                  # toward its functional circle
+                else:
+                    sign = 1.0 if k % 2 == 0 else -1.0                 # alternate sides
+                    score -= 0.5 * sign * float(u[0] * s_xy[1] - u[1] * s_xy[0])
+            if best is None or score < best[0]:
+                best = (score, trial)
+        placed = best[1] + targets[k]
+        for i, a in enumerate(atoms):
+            conf.SetAtomPosition(a, placed[i].tolist())
+
+        msg = f"  Residue {k} ({ri.get('aa', '?')}): Calpha on its circle"
+        if side and want is not None:
+            s_xy = best[1][side, :2].mean(axis=0)
+            if np.linalg.norm(s_xy) > 1e-6:
+                cosang = float(np.clip(s_xy @ want / np.linalg.norm(s_xy), -1.0, 1.0))
+                msg += f", side chain {np.degrees(np.arccos(cosang)):.0f} deg from its functional circle"
+        print(msg)
 
 
 def find_glycosylation_site(peptide_data, residue_index=0, aa_type=None):
@@ -1327,7 +1460,7 @@ def _orient_side_chains_cyclic(mol, all_positions, residue_info, residue_data):
             continue
 
         cv /= np.linalg.norm(cv); tv /= np.linalg.norm(tv)
-        angle = np.arctan2(np.cross(cv, tv), np.dot(cv, tv))
+        angle = np.arctan2(cv[0] * tv[1] - cv[1] * tv[0], np.dot(cv, tv))
         cos_a, sin_a = np.cos(angle), np.sin(angle)
         rot2d = np.array([[cos_a, -sin_a], [sin_a, cos_a]])
 

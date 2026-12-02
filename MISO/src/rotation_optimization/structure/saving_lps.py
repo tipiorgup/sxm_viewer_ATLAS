@@ -510,9 +510,15 @@ def add_peptide_to_combined(combined_rw, peptide_data, atoms_to_remove):
         'mol': combined_rw
     }
 
-def add_peptide_bonds_to_structure(combined_rw, peptide_bond_info, peptide_offset, atoms_removed, processed_mols):
+def add_peptide_bonds_to_structure(combined_rw, peptide_bond_info, peptide_offset, atoms_removed, processed_mols,
+                                   move_peptide=True):
     """
     Add glycosidic linkages between sugar and peptide with trans configuration enforcement.
+
+    move_peptide=False (rigid residue placement): the linkage torsion atoms are
+    recorded but no coordinate is changed, because setting the torsion rotates
+    the whole peptide about the sugar to amino acid bond and swings every
+    Calpha off its circle.
     
     Approach:
     1. Create all bonds WITHOUT trans enforcement
@@ -646,17 +652,27 @@ def add_peptide_bonds_to_structure(combined_rw, peptide_bond_info, peptide_offse
     
     # STEP 5: Enforce trans geometry on all bonds at once
     print(f"\nEnforcing trans configuration on {len(bonds_created)} bonds...")
-    enforced_atoms=enforce_trans_configuration(combined_rw, bonds_created, conf)
+    enforced_atoms=enforce_trans_configuration(combined_rw, bonds_created, conf, move=move_peptide)
     
     return enforced_atoms
 
-def enforce_trans_configuration(mol_rw, bonds_created, conf):
+def enforce_trans_configuration(mol_rw, bonds_created, conf, move=True):
     """
     Enforce trans configuration on glycosidic bonds.
     
     For N-glycosidic bonds: Set dihedral around C-N bond to ~180°
     For O-glycosidic bonds: Set dihedrals around C-O and O-peptide bonds to ~180°
+
+    move=False: return the same dihedral atom sets without changing any
+    coordinate (the rigid residue placement keeps every Calpha on its circle).
     """
+    if not move:
+        saved = conf.GetPositions()
+        out = enforce_trans_configuration(mol_rw, bonds_created, conf, move=True)
+        for i in range(len(saved)):
+            conf.SetAtomPosition(i, saved[i].tolist())
+        print("  (rigid residue placement: linkage torsions recorded, peptide not rotated)")
+        return out
     Chem.GetSymmSSSR(mol_rw)
     for bond_info in bonds_created:
         bond_type = bond_info['type']
@@ -1385,7 +1401,9 @@ def export_complete_glycopeptide(
     
     # Step 9: Add peptide bonds (sugar-peptide linkages)
     if peptide_offset:
-        enforced_atoms = add_peptide_bonds_to_structure(combined_rw, peptide_bond_info, peptide_offset, all_atoms_to_remove, processed_mols)
+        enforced_atoms = add_peptide_bonds_to_structure(
+            combined_rw, peptide_bond_info, peptide_offset, all_atoms_to_remove, processed_mols,
+            move_peptide=peptide_data.get('placement') != 'rigid_residues')
     
     # ========================================================================
     # Step 10: Finalize and save
@@ -1748,6 +1766,17 @@ def restore_glycopeptide_positions(final_mol, molecule_data_dict, peptide_data, 
     if len(ca_indices) != len(exp_residues):
         print(f"  WARNING: Expected {len(exp_residues)} residues, found {len(ca_indices)} Ca atoms!")
         return
+
+    if peptide_data.get('placement') == 'rigid_residues':
+        # The builder already put every Calpha on its circle with the residue
+        # kept rigid; moving residues here would open the peptide bonds and
+        # flattening would erase the chirality.  Only report.
+        for i, ca_idx in enumerate(ca_indices):
+            p = conf.GetAtomPosition(ca_idx)
+            t = exp_residues[i]['ca_position']
+            print(f"  Residue {i} ({exp_residues[i]['aa']}): Calpha "
+                  f"{np.hypot(p.x - t[0], p.y - t[1]):.2f} A from its circle (not moved)")
+        return
     
     # DEBUG: Print what we're matching
     print(f"\nMatching Cα atoms by sequential order:")
@@ -1806,7 +1835,7 @@ def restore_glycopeptide_positions(final_mol, molecule_data_dict, peptide_data, 
                 tv = target_xy  - ca_xy
                 if np.linalg.norm(cv) > 0.1 and np.linalg.norm(tv) > 0.1:
                     cv /= np.linalg.norm(cv); tv /= np.linalg.norm(tv)
-                    angle = np.arctan2(np.cross(cv, tv), np.dot(cv, tv))
+                    angle = np.arctan2(cv[0] * tv[1] - cv[1] * tv[0], np.dot(cv, tv))
                     cos_a, sin_a = np.cos(angle), np.sin(angle)
                     rot2d = np.array([[cos_a, -sin_a], [sin_a, cos_a]])
                     for atom_idx in side_atoms:

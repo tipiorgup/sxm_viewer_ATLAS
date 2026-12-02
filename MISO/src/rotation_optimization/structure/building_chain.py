@@ -18,6 +18,7 @@ from .bonds_creation import (
     solve_phosphate_position_IK,
 )
 from ..geometry.geometry_utils import get_ring_normal
+from ...direction_targets import check_coordinate_target
 
 
 """
@@ -102,7 +103,14 @@ def normalize_linkage_definitions(linkage_definitions):
         
         else:
             raise ValueError(f"Invalid linkage format: {link}. Expected 3 (coordinate), 4, or 6 elements.")
-    
+
+    # A coordinate target must already be [x, y, z].  A one number target is a
+    # row of the coordinates CSV that was never looked up; numpy would
+    # broadcast [n] to the point (n, n, n) without any error.
+    for link in normalized_linkages:
+        if isinstance(link[2], (list, np.ndarray)):
+            check_coordinate_target(link[2], f"{link[0]}.{link[1]}")
+
     return normalized_linkages
 
 

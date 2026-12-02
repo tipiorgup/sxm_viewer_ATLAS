@@ -4,6 +4,8 @@ import argparse
 import pickle
 from contextlib import contextmanager
 import pipeline as lpf
+from src.direction_targets import (resolve_direction_targets, validate_directions,
+                                   direction_angles, DIRECTION_FLAG_DEG)
 from rdkit.Geometry import rdGeometry
 import numpy as np
 
@@ -224,6 +226,35 @@ def parse_arguments():
         default=1.0,
         help="Rigid REFINE: ceiling height above the thickest rigid sugar (Angstrom, default: 1.0)"
     )
+    parser.add_argument(
+        "--r0_ca",
+        type=float,
+        default=1.0,
+        help="Rigid REFINE with a peptide: radius (Angstrom) around each Calpha circle "
+             "inside which the Calpha moves freely in x and y (default: 1.0). The circles "
+             "are centres of bright STM spots, not atom positions."
+    )
+    parser.add_argument(
+        "--k_ca",
+        type=float,
+        default=50.0,
+        help="Rigid REFINE with a peptide: stiffness (kcal/mol/A^2) of the Calpha restraint "
+             "outside r0_ca (default: 50, as k_xy for sugars)"
+    )
+    parser.add_argument(
+        "--r0_func",
+        type=float,
+        default=1.0,
+        help="Rigid REFINE with a peptide: radius (Angstrom) around each functional circle "
+             "inside which the residue's functional point moves freely in x and y (default: 1.0)"
+    )
+    parser.add_argument(
+        "--k_func",
+        type=float,
+        default=50.0,
+        help="Rigid REFINE with a peptide: stiffness (kcal/mol/A^2) of the functional point "
+             "restraint outside r0_func (default: 50)"
+    )
     args = parser.parse_args()
     return args
 
@@ -233,6 +264,7 @@ BUILD_OPTION_DEFAULTS = {
     'no_joint_rotation': False, 'max_gap': 6.0, 'pool_factor': 4, 'refine': 'rigid',
     'r0_xy': 0.5, 'k_xy': 50.0, 'ceiling_margin': 1.0,
     'gravity': None, 'compression_steps': None,       # None: src/constants.py
+    'r0_ca': 1.0, 'k_ca': 50.0, 'r0_func': 1.0, 'k_func': 50.0,
 }
 
 
@@ -284,6 +316,18 @@ def apply_build_options(args, config, argv=None):
     return args
 
 
+def final_refine_mode(args, sugars, has_peptide):
+    """The REFINE engine a system will get: auto means rigid when there are
+    sugars and no peptide, atom otherwise; a system without sugars has nothing
+    to keep rigid and always uses atom."""
+    mode = args.refine
+    if mode == "auto":
+        mode = "rigid" if (sugars and not has_peptide) else "atom"
+    if mode == "rigid" and not sugars:
+        mode = "atom"
+    return mode
+
+
 # ============================================================================
 # MAIN
 # ============================================================================
@@ -311,6 +355,11 @@ def main():
     conformers_selection = config.get('conformer_selection', {}).get('strategy', 'lowest_energy')
     base_name = os.path.splitext(os.path.basename(config['sxm_file']))[0]
     circles, brightness = lpf.load_circle_data(config['circle_input_path'])
+    # [n] in a direction entry is row n of the coordinates CSV: look it up once
+    # here so every later step (assembly, face screening, joint rotation) gets
+    # the point itself.
+    if config.get('direction'):
+        config['direction'] = resolve_direction_targets(config['direction'], circles)
 
     stm_npz_path = config.get('stm_grid_path', None)
     if stm_npz_path is not None and os.path.exists(stm_npz_path):
@@ -384,6 +433,20 @@ def main():
         molecule_data_dict = {}
         mol_name_to_conformer = {}
 
+    # Directions: carbons aimed at points (coordinate entries of `direction`).
+    # They are kept through assembly, joint rotation and REFINE with a free
+    # wobble; one that cannot be met is flagged, never a reason to drop a polymer.
+    directions = lpf.config_directions(config) if sugars else []
+    if directions:
+        print("\n" + "="*70)
+        print("DIRECTIONS")
+        print("="*70)
+        for w in validate_directions(directions, molecule_data_dict):
+            print(f"  ! {w}")
+        for d in directions:
+            t = d['target']
+            print(f"  {d['name']:<16} -> ({t[0]:.2f}, {t[1]:.2f}, {t[2]:.2f}) A")
+
     # ========================================================================
     # GENERATE N INDEPENDENT POLYMERS
     # ========================================================================
@@ -398,6 +461,8 @@ def main():
     assembled_coords = []          # (polymer_idx, label, coords) for duplicate checks
     state_log = []                 # (label, status, polymer_idx, worst_gap, reason)
     rigid_log = []                 # (polymer_idx, label, rigid REFINE report)
+    direction_log = []             # (polymer_idx, label, {name: angle after assembly},
+                                   #  {name: angle after joint rotation}, REFINE rows)
     lipid_log = []                 # (polymer_idx, label, lipid info, before, after)
     if sugars and args.faces == "enumerate":
         face_mol_order, face_states, screening = lpf.plan_face_states(
@@ -414,10 +479,21 @@ def main():
             print(f"  Face pre screen: {n_valid} of {2 ** len(face_mol_order)} states possible")
             for m in face_mol_order:
                 sc = screening.get(m)
-                if sc and sc['note'] in ('face fixed by layout', 'neither face fits'):
+                if sc and sc['note'] in ('face fixed by layout', 'neither face fits',
+                                         'directions conflict'):
                     face = ''.join('0' if f == 1 else '1' for f in sc['valid'])
+                    best = sc.get('direction_best') or {}
+                    dir_note = (f"; best direction angle face0 {best[1]:.0f} deg, face1 "
+                                f"{best[-1]:.0f} deg" if best else "")
                     print(f"    {m}: {sc['note']} (allowed {face}; slack face0 "
-                          f"{sc['slack'][1]:+.2f} A, face1 {sc['slack'][-1]:+.2f} A)")
+                          f"{sc['slack'][1]:+.2f} A, face1 {sc['slack'][-1]:+.2f} A{dir_note})")
+            clash = [m for m in face_mol_order
+                     if screening.get(m, {}).get('note') == 'directions conflict']
+            if clash:
+                print(f"  ! Directions conflict: {', '.join(clash)} cannot meet all their "
+                      f"directions in either face. Both faces are built as close as possible "
+                      f"and the directions are flagged; check the carbon and point of each "
+                      f"direction on these sugars.")
             far = [m for m in face_mol_order
                    if screening.get(m, {}).get('note') == 'neither face fits']
             if far:
@@ -502,6 +578,14 @@ def main():
                                                   f"{rmsd:.2f} A of polymer {prev_idx} ({prev_label}): "
                                                   f"near duplicate")
                                 assembled_coords.append((polymer_idx, label, coords))
+                        dir_assembly, dir_joint = {}, {}
+                        if directions:
+                            if joint_report is not None:
+                                dir_assembly = {r['name']: r['angle_start']
+                                                for r in joint_report['directions']}
+                                dir_joint = {r['name']: r['angle'] for r in joint_report['directions']}
+                            else:
+                                dir_assembly = direction_angles(chain_dict, directions)
                         with timer.section(f"{tag}   Phosphate linkages", level=3):
                             phosphate_bonds_with_names, unbonded_monomers = lpf.add_phosphate_linkages(
                                 config, molecule_data_dict, chain_dict
@@ -522,8 +606,25 @@ def main():
                         all_lipids = []
 
                     with timer.section(f"{tag}   Peptide building", level=3):
-                        peptide_data = lpf.build_peptide(config, circles)
-                        print(f"DEBUG peptide_data: {peptide_data}")
+                        # The rigid REFINE gets rigid residues (3D, L kept,
+                        # Calpha on its circle); the atom REFINE keeps the
+                        # previous flattened placement it was tuned for.
+                        placement = ('rigid_residues'
+                                     if final_refine_mode(args, sugars, 'peptide' in config) == 'rigid'
+                                     else 'legacy')
+                        peptide_data = lpf.build_peptide(config, circles, placement=placement)
+                        if peptide_data is not None and not getattr(args, '_peptide_checked', False):
+                            args._peptide_checked = True
+                            bonded = {}
+                            for bd in config.get('peptide_bonds') or []:
+                                s_name, ridx = ((bd['sugar_mol'], bd['residue_index'])
+                                                if isinstance(bd, dict) else (bd[0], bd[3]))
+                                if s_name in chain_dict and chain_dict[s_name].get('COM') is not None:
+                                    bonded[int(ridx)] = (s_name, chain_dict[s_name]['COM'])
+                            from src.rotation_optimization.rigid_refine.peptide import (
+                                check_peptide_input)
+                            check_peptide_input(peptide_data['experimental_data'], bonded,
+                                                r0_ca=args.r0_ca, r0_func=args.r0_func)
 
                     with timer.section(f"{tag}   Peptide linkages", level=3):
                         peptide_linkages = lpf.create_peptide_linkages(
@@ -621,9 +722,9 @@ def main():
                         print("  (no sugars in this system: atom level REFINE)")
                         refine_mode = "atom"
                     elif refine_mode == "rigid" and peptide_data is not None:
-                        print("  (rigid REFINE with a peptide: peptide atoms are free "
-                              "particles, linker ring atoms stay fixed; not yet validated "
-                              "on a glycopeptide)")
+                        print("  (rigid REFINE with a peptide: each Calpha and functional "
+                              "point held near its circle, residues kept L, linker ring "
+                              "atoms stay fixed)")
                     print(f"\n  REFINE mode: {refine_mode}")
 
                     if refine_mode == "rigid":
@@ -645,15 +746,30 @@ def main():
                                 rigid_kw['compression_steps'] = args.compression_steps
                             rigid_cfg = RigidRefineConfig(
                                 r0_xy=args.r0_xy, k_xy=args.k_xy,
-                                ceiling_margin=args.ceiling_margin, **rigid_kw)
+                                ceiling_margin=args.ceiling_margin,
+                                r0_ca=args.r0_ca, k_ca=args.k_ca,
+                                r0_func=args.r0_func, k_func=args.k_func, **rigid_kw)
                             optimized_mol, rigid_report = refine_structure(
                                 final_with_h, final_no_h, chain_dict,
                                 [tuple(link) for link in config.get('glycosidic_bonds', [])],
                                 fixed_atoms=fixed_atoms, config=rigid_cfg,
-                                pins=lpf.lipid_pins(final_with_h, all_lipids))
+                                pins=lpf.lipid_pins(final_with_h, all_lipids),
+                                directions=directions,
+                                peptide=(peptide_data['experimental_data']
+                                         if peptide_data is not None else None))
+                            pep_rep = rigid_report.get('peptide')
                             success = (rigid_report['max_rigid_rmsd'] < 1e-6
-                                       and rigid_report['faces_kept'])
+                                       and rigid_report['faces_kept']
+                                       and (pep_rep is None
+                                            or pep_rep['n_D'] + pep_rep['n_flat'] == 0))
+                            if pep_rep is not None and pep_rep['n_D'] + pep_rep['n_flat']:
+                                print(f"  ! {pep_rep['n_D']} residue(s) ended as D amino acids and "
+                                      f"{pep_rep['n_flat']} with a flat Calpha: polymer marked "
+                                      f"as failed")
                             rigid_log.append((polymer_idx, face_label, rigid_report))
+                            if directions:
+                                direction_log.append((polymer_idx, face_label, dir_assembly,
+                                                      dir_joint, rigid_report['directions']))
                     else:
                         with timer.section(f"{tag}   Geometry check/fix", level=3):
                             final_with_h = lpf.check_and_fix_geometry(final_with_h)
@@ -749,14 +865,45 @@ def main():
         path = f"{base_name}_rigid_refine.csv"
         with open(path, "w") as fh:
             fh.write("polymer,face_state,rigid_ok,faces_kept,mmff_energy_kcal,mmff_energy_before,"
-                     "worst_linkage_stretch_A,max_xy_drift_A,thickness_A,seconds\n")
+                     "worst_linkage_stretch_A,max_xy_drift_A,thickness_A,seconds,"
+                     "max_ca_drift_A,max_func_drift_A,d_residues,flat_calpha_residues,"
+                     "longest_peptide_bond_A,worst_omega_dev_deg,worst_direction_deg\n")
             for pidx, label, rep in rigid_log:
                 stretch = max((r['stretch'] for r in rep['linkages']), default=0.0)
                 drift = max((r['xy_drift'] for r in rep['beads']), default=0.0)
+                pep = rep.get('peptide')
+                if pep is None:
+                    pep_cols = ",,,,,"
+                else:
+                    fd = pep['max_func_drift']
+                    pep_cols = (f"{pep['max_ca_drift']:.3f},{'' if fd is None else f'{fd:.3f}'},"
+                                f"{pep['n_D']},{pep['n_flat']},{pep['longest_bond']:.3f},"
+                                f"{pep['worst_omega_dev']:.1f}")
                 fh.write(f"{pidx},{label},{int(rep['max_rigid_rmsd'] < 1e-6)},"
                          f"{int(rep['faces_kept'])},{rep['energy_mmff']:.2f},"
                          f"{rep['energy_mmff_before']:.2f},{stretch:.3f},{drift:.3f},"
-                         f"{max(rep['thickness']):.2f},{rep['run']['seconds']:.1f}\n")
+                         f"{max(rep['thickness']):.2f},{rep['run']['seconds']:.1f},{pep_cols},"
+                         + (f"{rep['worst_direction']:.1f}" if rep.get('directions') else "")
+                         + "\n")
+        if any(rep.get('peptide') for _, _, rep in rigid_log):
+            pep_path = f"{base_name}_peptide.csv"
+            with open(pep_path, "w") as fh:
+                fh.write("polymer,face_state,residue,aa,ca_drift_start_A,ca_drift_A,"
+                         "func_point,func_drift_start_A,func_drift_A,hand,calpha_volume_A3,"
+                         "ca_z_A\n")
+                for pidx, label, rep in rigid_log:
+                    pep, pep0 = rep.get('peptide'), rep.get('peptide_start')
+                    if not pep:
+                        continue
+                    for r, r0 in zip(pep['residues'], pep0['residues']):
+                        fs = '' if r0['func_drift'] is None else f"{r0['func_drift']:.3f}"
+                        fe = '' if r['func_drift'] is None else f"{r['func_drift']:.3f}"
+                        fh.write(f"{pidx},{label},{r['residue']},{r['aa']},{r0['ca_drift']:.3f},"
+                                 f"{r['ca_drift']:.3f},{r['func_kind'] or ''},{fs},{fe},"
+                                 f"{r['hand'] or ''},"
+                                 f"{'' if r['volume'] is None else format(r['volume'], '.2f')},"
+                                 f"{r['z']:.2f}\n")
+            print(f"Peptide per residue (Calpha and functional drift, hand) -> {pep_path}")
         state_path = f"{base_name}_rigid_state.csv"
         with open(state_path, "w") as fh:
             fh.write("polymer,face_state,bead,com_x,com_y,com_z,qx,qy,qz,qw,"
@@ -770,9 +917,48 @@ def main():
         print(f"\nRigid REFINE summary -> {path}")
         print(f"Rigid body state (COM + quaternion per sugar) -> {state_path}")
         for pidx, label, rep in rigid_log:
+            pep = rep.get('peptide')
+            pep_s = ''
+            if pep is not None:
+                fd = pep['max_func_drift']
+                pep_s = (f", peptide: Calpha max {pep['max_ca_drift']:.2f} A"
+                         + ('' if fd is None else f", functional max {fd:.2f} A")
+                         + f", {pep['n_D']} D, {pep['n_flat']} flat, longest bond "
+                         f"{pep['longest_bond']:.2f} A")
             print(f"  polymer {pidx} {label}: MMFF {rep['energy_mmff']:.1f} kcal/mol, "
                   f"faces kept {rep['faces_kept']}, worst stretch "
-                  f"{max((r['stretch'] for r in rep['linkages']), default=0.0):+.3f} A")
+                  f"{max((r['stretch'] for r in rep['linkages']), default=0.0):+.3f} A{pep_s}")
+
+    if direction_log:
+        path = f"{base_name}_directions.csv"
+        targets = {d['name']: d for d in directions}
+        n_flag = 0
+        with open(path, "w") as fh:
+            fh.write("polymer,face_state,direction,sugar,carbon,target_x,target_y,target_z,"
+                     "angle_assembly_deg,angle_joint_deg,angle_refine_deg,flagged\n")
+            for pidx, label, a_asm, a_joint, refine_rows in direction_log:
+                a_ref = {r['name']: r['angle'] for r in refine_rows}
+                for name, d in targets.items():
+                    final = a_ref.get(name, a_joint.get(name, a_asm.get(name)))
+                    flagged = final is not None and final > DIRECTION_FLAG_DEG
+                    n_flag += int(flagged)
+                    cells = [a_asm.get(name), a_joint.get(name), a_ref.get(name)]
+                    t = d['target']
+                    fh.write(f"{pidx},{label},{name},{d['sugar']},{d['carbon']},"
+                             f"{t[0]:.3f},{t[1]:.3f},{t[2]:.3f},"
+                             + ",".join('' if c is None else f"{c:.1f}" for c in cells)
+                             + f",{int(flagged)}\n")
+        print(f"\nDirections (angle seen from above, flagged above {DIRECTION_FLAG_DEG:.0f} deg) "
+              f"-> {path}")
+        for pidx, label, a_asm, a_joint, refine_rows in direction_log:
+            for r in refine_rows:
+                print(f"  polymer {pidx} {label} {r['name']:<16} assembly "
+                      f"{a_asm.get(r['name'], float('nan')):5.1f}, joint "
+                      f"{a_joint.get(r['name'], float('nan')):5.1f}, REFINE {r['angle']:5.1f} deg"
+                      + ("  FLAGGED" if r['flagged'] else ""))
+        if n_flag:
+            print(f"  {n_flag} direction(s) could not be met; those polymers are built as close as "
+                  f"possible and flagged")
 
     if state_log:
         with open(f"{base_name}_face_states.csv", "w") as fh:
