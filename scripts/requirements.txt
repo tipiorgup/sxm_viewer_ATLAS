@@ -15,3 +15,9 @@ PyYAML>=6.0
 pandas>=2.0
 MDAnalysis>=2.0
 openmm>=8.0
+
+# GUI optional features: drift correction, image compare, animations
+scikit-image>=0.22
+imageio>=2.31
+imageio-ffmpeg>=0.4.9
+pillow>=10.0
