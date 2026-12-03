@@ -38,16 +38,42 @@ SXM Viewer provides an integrated environment for:
 
 ## Quick start
 
-```powershell
-git clone https://github.com/Ex-libris/sxm_viewer.git
-cd sxm_viewer
-conda create -n sxmviewer python=3.11
-conda activate sxmviewer
-cd .\scripts
-python -m pip install -r .\requirements.txt
-cd ..
+You need conda (Miniforge or Anaconda). Both install in your user folder, without administrator rights.
+Miniforge: https://github.com/conda-forge/miniforge
+
+### Windows
+
+Open "Miniforge Prompt" (or "Anaconda Prompt") and run:
+
+```
+conda create -n sxm_viewer -c conda-forge python=3.11 pip git
+conda activate sxm_viewer
+git clone https://github.com/tipiorgup/sxm_viewer_ATLAS.git
+cd sxm_viewer_ATLAS
+python -m pip install -r scripts/requirements.txt
 python -m sxm_viewer
 ```
+
+### Linux (no sudo needed)
+
+```
+conda create -n sxm_viewer -c conda-forge python=3.11 pip git libgl libegl libglib libxkbcommon xcb-util-image xcb-util-keysyms xcb-util-renderutil xcb-util-wm fontconfig dbus
+conda activate sxm_viewer
+git clone https://github.com/tipiorgup/sxm_viewer_ATLAS.git
+cd sxm_viewer_ATLAS
+python -m pip install -r scripts/requirements.txt
+python -m sxm_viewer
+```
+
+If the window does not open and the error mentions the Qt platform plugin "xcb", run this once, then start again:
+
+```
+conda env config vars set LD_LIBRARY_PATH="$CONDA_PREFIX/lib"
+conda deactivate
+conda activate sxm_viewer
+```
+
+Always start the program from the `sxm_viewer_ATLAS` folder, not from `scripts`.m sxm_viewer
 
 See the full installation guide in the MkDocs site for the Windows installer helper and troubleshooting notes.
 
