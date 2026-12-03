@@ -9074,7 +9074,7 @@ QLabel:hover {{
                 if fmt == "gif":
                     iio.imwrite(out_path, norm_frames, plugin="pillow", loop=0, duration=1000.0 / max(1, fps_spin.value()))
                 elif fmt == "mp4":
-                    iio.imwrite(out_path, norm_frames, plugin="ffmpeg", fps=max(1, fps_spin.value()))
+                    iio.imwrite(out_path, norm_frames, plugin="FFMPEG", fps=max(1, fps_spin.value()))
                 else:
                     stem = Path(out_path).with_suffix("")
                     for i, fr in enumerate(norm_frames):
@@ -9256,7 +9256,7 @@ QLabel:hover {{
             fps = max(1, speed_slider.value())
             try:
                 if suffix == ".mp4":
-                    iio.imwrite(out_path, frames_out, plugin="ffmpeg", fps=fps)
+                    iio.imwrite(out_path, frames_out, plugin="FFMPEG", fps=fps)
                 else:
                     iio.imwrite(out_path, frames_out, plugin="pillow", loop=0, duration=max(20, int(1000 / fps)))
             except Exception as exc:
